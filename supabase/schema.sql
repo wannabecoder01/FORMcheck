@@ -38,3 +38,6 @@ create index if not exists idx_form_analyses_created_at on public.form_analyses 
 -- which safely bypasses RLS while keeping these tables locked from public browser access.
 alter table public.error_logs enable row level security;
 alter table public.form_analyses enable row level security;
+
+grant all privileges on table public.error_logs to service_role;
+grant all privileges on table public.form_analyses to service_role;

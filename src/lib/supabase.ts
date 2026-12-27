@@ -31,8 +31,12 @@ const globalLogs = globalThis as typeof globalThis & {
 const memoryErrors = (globalLogs.__formcheckMemoryErrorLogs ??= []);
 const memoryAnalyses = (globalLogs.__formcheckMemoryAnalyses ??= []);
 
+function normalizeSupabaseUrl(raw: string): string {
+  return raw.trim().replace(/\/rest\/v1\/?$/i, "").replace(/\/+$/, "");
+}
+
 export function isSupabaseConfigured(): boolean {
-  const url = process.env.SUPABASE_URL?.trim();
+  const url = normalizeSupabaseUrl(process.env.SUPABASE_URL ?? "");
   const key = process.env.SUPABASE_SERVICE_ROLE_KEY?.trim();
   return Boolean(url && key && url.startsWith("https://") && key.length >= 20);
 }
@@ -40,7 +44,7 @@ export function isSupabaseConfigured(): boolean {
 export function getSupabaseAdmin(): SupabaseClient | null {
   if (!isSupabaseConfigured()) return null;
   return createClient(
-    process.env.SUPABASE_URL!.trim(),
+    normalizeSupabaseUrl(process.env.SUPABASE_URL!),
     process.env.SUPABASE_SERVICE_ROLE_KEY!.trim(),
     {
       auth: {
