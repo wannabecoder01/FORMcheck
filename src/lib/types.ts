@@ -1,14 +1,26 @@
 export type ExerciseId =
   | "bicep-curl"
+  | "hammer-curl"
   | "bench-press"
-  | "pull-up"
-  | "lat-pulldown"
-  | "squat"
-  | "hanging-leg-raise"
-  | "shoulder-press"
-  | "lateral-raise"
+  | "incline-bench-press"
   | "chest-fly"
   | "push-up"
+  | "dips"
+  | "tricep-pushdown"
+  | "pull-up"
+  | "lat-pulldown"
+  | "barbell-row"
+  | "seated-cable-row"
+  | "face-pull"
+  | "shoulder-press"
+  | "lateral-raise"
+  | "squat"
+  | "deadlift"
+  | "romanian-deadlift"
+  | "lunge"
+  | "bulgarian-split-squat"
+  | "leg-press"
+  | "hanging-leg-raise"
   | "plank";
 
 export type ExerciseSelection = "auto" | ExerciseId;
@@ -106,5 +118,5 @@ export interface BodyMetrics {
 export interface AppStatusResponse {
   aiConfigured: boolean;
   model: string;
-  privateVideos: Record<ExerciseId, string | null>;
+  privateVideos: Partial<Record<ExerciseId, string | null>>;
 }

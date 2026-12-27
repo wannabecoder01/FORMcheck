@@ -110,7 +110,7 @@ const RESPONSE_JSON_SCHEMA = {
     detectedExerciseId: {
       type: "string",
       description:
-        "Exact matching ID from the supported catalog (bicep-curl, bench-press, pull-up, lat-pulldown, squat, hanging-leg-raise, shoulder-press, lateral-raise [also known as shoulder fly / side raise], chest-fly, push-up, plank), or closest match.",
+        "Exact matching ID from the supported catalog (bicep-curl, hammer-curl, bench-press, incline-bench-press, chest-fly, push-up, dips, tricep-pushdown, pull-up, lat-pulldown, barbell-row, seated-cable-row, face-pull, shoulder-press, lateral-raise [also known as shoulder fly / side raise], squat, deadlift, romanian-deadlift, lunge, bulgarian-split-squat, leg-press, hanging-leg-raise, plank), or closest match.",
     },
     detectedExerciseName: {
       type: "string",
@@ -497,7 +497,7 @@ export async function POST(request: Request) {
     }
 
     const cacheKey = videoHash
-      ? `v3::${videoHash}::${exerciseOverride.toLowerCase()}::${userNote.toLowerCase()}`
+      ? `v4::${videoHash}::${exerciseOverride.toLowerCase()}::${userNote.toLowerCase()}`
       : null;
 
     if (cacheKey) {

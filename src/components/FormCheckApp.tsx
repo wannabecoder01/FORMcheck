@@ -53,19 +53,7 @@ export function FormCheckApp() {
   const [status, setStatus] = useState<AppStatusResponse>({
     aiConfigured: false,
     model: "gemini-3.5-flash-lite",
-    privateVideos: {
-      "bicep-curl": null,
-      "bench-press": null,
-      "pull-up": null,
-      "lat-pulldown": null,
-      squat: null,
-      "hanging-leg-raise": null,
-      "shoulder-press": null,
-      "lateral-raise": null,
-      "chest-fly": null,
-      "push-up": null,
-      plank: null,
-    },
+    privateVideos: {},
   });
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
