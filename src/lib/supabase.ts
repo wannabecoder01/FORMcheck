@@ -11,7 +11,21 @@ export interface ErrorLogEntry {
   context: Record<string, unknown>;
 }
 
-// Lightweight in-memory fallback when Supabase env vars aren't configured yet
+export interface FeedbackEntry {
+  id: string;
+  created_at: string;
+  analysis_id: string | null;
+  exercise_id: string;
+  exercise_name: string;
+  overall_score: number;
+  rating: "good" | "bad";
+  reason_tags: string[];
+  note: string | null;
+  model_used: string | null;
+  video_file_name: string | null;
+}
+
+// Lightweight in-memory fallback when Supabase env vars or feedback table aren't set yet
 const globalLogs = globalThis as typeof globalThis & {
   __formcheckMemoryErrorLogs?: ErrorLogEntry[];
   __formcheckMemoryAnalyses?: Array<{
@@ -26,10 +40,12 @@ const globalLogs = globalThis as typeof globalThis & {
     model_used: string | null;
     video_file_name: string | null;
   }>;
+  __formcheckMemoryFeedback?: FeedbackEntry[];
 };
 
 const memoryErrors = (globalLogs.__formcheckMemoryErrorLogs ??= []);
 const memoryAnalyses = (globalLogs.__formcheckMemoryAnalyses ??= []);
+const memoryFeedback = (globalLogs.__formcheckMemoryFeedback ??= []);
 
 function normalizeSupabaseUrl(raw: string): string {
   return raw.trim().replace(/\/rest\/v1\/?$/i, "").replace(/\/+$/, "");
@@ -72,7 +88,6 @@ export async function logErrorEvent(input: {
     context: input.context ?? {},
   };
 
-  // Always keep a copy in server console logs (visible in Vercel Logs too)
   console.error(`[FormCheck:${entry.source}]`, entry.error_code ?? "", entry.message, entry.context);
 
   const supabase = getSupabaseAdmin();
@@ -92,7 +107,6 @@ export async function logErrorEvent(input: {
     }
   }
 
-  // Fallback to bounded in-memory buffer
   memoryErrors.unshift(entry);
   if (memoryErrors.length > 50) memoryErrors.length = 50;
 }
@@ -139,10 +153,112 @@ export async function saveFormAnalysis(result: FormAnalysisResult): Promise<void
   if (memoryAnalyses.length > 50) memoryAnalyses.length = 50;
 }
 
+export async function saveAnalysisFeedback(input: {
+  analysisId?: string | null;
+  exerciseId: string;
+  exerciseName: string;
+  overallScore: number;
+  rating: "good" | "bad";
+  reasonTags?: string[];
+  note?: string | null;
+  modelUsed?: string | null;
+  videoFileName?: string | null;
+}): Promise<{ storage: "supabase" | "memory"; entry: FeedbackEntry }> {
+  const cleanTags = (input.reasonTags ?? [])
+    .map((t) => String(t).trim().slice(0, 40))
+    .filter(Boolean)
+    .slice(0, 8);
+  const cleanNote = input.note ? String(input.note).trim().slice(0, 600) : null;
+
+  const entry: FeedbackEntry = {
+    id: crypto.randomUUID(),
+    created_at: new Date().toISOString(),
+    analysis_id: input.analysisId ? String(input.analysisId).slice(0, 120) : null,
+    exercise_id: String(input.exerciseId).slice(0, 60),
+    exercise_name: String(input.exerciseName).slice(0, 120),
+    overall_score: Math.max(0, Math.min(100, Math.round(input.overallScore))),
+    rating: input.rating,
+    reason_tags: cleanTags,
+    note: cleanNote,
+    model_used: input.modelUsed ? String(input.modelUsed).slice(0, 80) : null,
+    video_file_name: input.videoFileName ? String(input.videoFileName).slice(0, 160) : null,
+  };
+
+  const supabase = getSupabaseAdmin();
+  if (supabase) {
+    try {
+      const { data, error } = await supabase
+        .from("analysis_feedback")
+        .insert({
+          analysis_id: entry.analysis_id,
+          exercise_id: entry.exercise_id,
+          exercise_name: entry.exercise_name,
+          overall_score: entry.overall_score,
+          rating: entry.rating,
+          reason_tags: entry.reason_tags,
+          note: entry.note,
+          model_used: entry.model_used,
+          video_file_name: entry.video_file_name,
+        })
+        .select("*")
+        .single();
+
+      if (!error && data) {
+        return { storage: "supabase", entry: data as FeedbackEntry };
+      }
+      console.error("[FormCheck:supabase] Failed to insert analysis_feedback:", error?.message);
+    } catch (err) {
+      console.error("[FormCheck:supabase] Feedback insert exception:", err);
+    }
+  }
+
+  memoryFeedback.unshift(entry);
+  if (memoryFeedback.length > 100) memoryFeedback.length = 100;
+  return { storage: "memory", entry };
+}
+
+/**
+ * Pulls recent 'bad' feedback entries with tags/notes so the live Gemini prompt
+ * automatically avoids repeating past scoring or cue mistakes.
+ * Kept short (max 8 notes) so the prompt stays fast and focused.
+ *
+ * NOTE for future multi-user launch: lock this query to an `is_owner = true` column
+ * so regular customers can rate Good/Bad without altering global model behavior.
+ */
+export async function fetchRecentTuningNotes(): Promise<FeedbackEntry[]> {
+  const supabase = getSupabaseAdmin();
+  if (supabase) {
+    try {
+      const { data, error } = await supabase
+        .from("analysis_feedback")
+        .select("*")
+        .eq("rating", "bad")
+        .order("created_at", { ascending: false })
+        .limit(8);
+
+      if (!error && data) {
+        return (data as FeedbackEntry[]).filter(
+          (row) => (row.note && row.note.trim().length > 0) || (row.reason_tags?.length ?? 0) > 0,
+        );
+      }
+    } catch {
+      // Table may not exist yet; gracefully return memory fallback
+    }
+  }
+
+  return memoryFeedback
+    .filter(
+      (row) =>
+        row.rating === "bad" &&
+        ((row.note && row.note.trim().length > 0) || (row.reason_tags?.length ?? 0) > 0),
+    )
+    .slice(0, 8);
+}
+
 export async function fetchRecentLogs() {
   const supabase = getSupabaseAdmin();
   if (supabase) {
-    const [errorsRes, analysesRes] = await Promise.all([
+    const [errorsRes, analysesRes, feedbackRes] = await Promise.all([
       supabase
         .from("error_logs")
         .select("*")
@@ -153,20 +269,32 @@ export async function fetchRecentLogs() {
         .select("id, created_at, exercise_id, exercise_name, overall_score, verdict, estimated_reps, mode, model_used, video_file_name")
         .order("created_at", { ascending: false })
         .limit(50),
+      supabase
+        .from("analysis_feedback")
+        .select("*")
+        .order("created_at", { ascending: false })
+        .limit(100),
     ]);
 
     if (!errorsRes.error && !analysesRes.error) {
+      const feedbackReady = !feedbackRes.error;
       return {
         storage: "supabase" as const,
+        feedbackTableReady: feedbackReady,
         errors: (errorsRes.data ?? []) as ErrorLogEntry[],
         analyses: analysesRes.data ?? [],
+        feedback: feedbackReady
+          ? ((feedbackRes.data ?? []) as FeedbackEntry[])
+          : memoryFeedback,
       };
     }
   }
 
   return {
     storage: "memory" as const,
+    feedbackTableReady: false,
     errors: memoryErrors,
     analyses: memoryAnalyses,
+    feedback: memoryFeedback,
   };
 }

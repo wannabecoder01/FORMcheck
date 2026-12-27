@@ -3,11 +3,14 @@
 import { useRef, useState } from "react";
 import {
   ArrowLeft,
+  Check,
   CheckCircle2,
   ExternalLink,
   Film,
   PlayCircle,
   Sparkles,
+  ThumbsDown,
+  ThumbsUp,
   Upload,
   AlertTriangle,
   Info,
@@ -136,6 +139,61 @@ export function ResultsView({
     ),
   );
   const [manualExerciseInput, setManualExerciseInput] = useState("");
+  const [feedbackRating, setFeedbackRating] = useState<"good" | "bad" | null>(null);
+  const [feedbackTags, setFeedbackTags] = useState<string[]>([]);
+  const [feedbackNote, setFeedbackNote] = useState("");
+  const [feedbackSubmitting, setFeedbackSubmitting] = useState(false);
+  const [feedbackSaved, setFeedbackSaved] = useState(false);
+  const [feedbackError, setFeedbackError] = useState<string | null>(null);
+
+  const FEEDBACK_TAGS_BAD = [
+    "Score too high",
+    "Score too low",
+    "Wrong exercise",
+    "Missed flaw",
+    "Tempo off",
+    "Wrong cue",
+  ];
+
+  const toggleFeedbackTag = (tag: string) => {
+    setFeedbackTags((prev) =>
+      prev.includes(tag) ? prev.filter((t) => t !== tag) : [...prev, tag],
+    );
+  };
+
+  const submitFeedback = async (ratingOverride?: "good" | "bad") => {
+    const ratingToSend = ratingOverride ?? feedbackRating;
+    if (!ratingToSend) return;
+    setFeedbackSubmitting(true);
+    setFeedbackError(null);
+    try {
+      const res = await fetch("/api/feedback", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          analysisId: result.id,
+          exerciseId: result.exerciseId,
+          exerciseName: result.exerciseName,
+          overallScore: result.overallScore,
+          rating: ratingToSend,
+          reasonTags: ratingToSend === "bad" ? feedbackTags : [],
+          note: feedbackNote.trim() || null,
+          modelUsed: result.modelUsed ?? null,
+          videoFileName: result.videoFileName,
+        }),
+      });
+      if (!res.ok) {
+        throw new Error("Could not save feedback. Please try again.");
+      }
+      setFeedbackSaved(true);
+    } catch (err) {
+      setFeedbackError(
+        err instanceof Error ? err.message : "Could not save feedback.",
+      );
+    } finally {
+      setFeedbackSubmitting(false);
+    }
+  };
 
   const activeRefVideo =
     exercise.referenceVideos.find((v) => v.id === selectedRefVideoId) ??
@@ -711,6 +769,116 @@ export function ResultsView({
                     className="hidden"
                   />
                 </label>
+              </div>
+            )}
+          </div>
+        )}
+      </section>
+
+      {/* Minimal Feedback Loop Card (customers see Good/Bad + optional note; no tuning controls exposed) */}
+      <section className="rounded-3xl border border-[#e6e4de] bg-white p-6 sm:p-7">
+        {feedbackSaved ? (
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5 text-sm font-medium text-[#141413]">
+              <Check className="h-4 w-4 text-emerald-600" />
+              Feedback saved — future analyses will use this to improve.
+            </div>
+            <span className="rounded-full bg-[#f3f2ed] px-3 py-1 text-xs font-medium text-[#52514c]">
+              Rated {feedbackRating === "good" ? "Good" : "Bad"}
+            </span>
+          </div>
+        ) : (
+          <div>
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="text-sm font-semibold text-[#141413]">
+                  Was this form check accurate?
+                </h2>
+                <p className="mt-0.5 text-xs text-[#686762]">
+                  Your rating helps improve future scoring and coaching cues.
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setFeedbackRating("good");
+                    setFeedbackTags([]);
+                  }}
+                  className={`inline-flex h-9 items-center gap-1.5 rounded-full border px-4 text-xs font-medium transition ${
+                    feedbackRating === "good"
+                      ? "border-emerald-600 bg-emerald-600 text-white"
+                      : "border-[#e6e4de] bg-[#fafaf8] text-[#141413] hover:border-[#141413]"
+                  }`}
+                >
+                  <ThumbsUp className="h-3.5 w-3.5" />
+                  Good
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setFeedbackRating("bad")}
+                  className={`inline-flex h-9 items-center gap-1.5 rounded-full border px-4 text-xs font-medium transition ${
+                    feedbackRating === "bad"
+                      ? "border-[#141413] bg-[#141413] text-white"
+                      : "border-[#e6e4de] bg-[#fafaf8] text-[#141413] hover:border-[#141413]"
+                  }`}
+                >
+                  <ThumbsDown className="h-3.5 w-3.5" />
+                  Bad
+                </button>
+              </div>
+            </div>
+
+            {feedbackRating && (
+              <div className="mt-4 space-y-3 border-t border-[#f0efe9] pt-4">
+                {feedbackRating === "bad" && (
+                  <div className="flex flex-wrap gap-1.5">
+                    {FEEDBACK_TAGS_BAD.map((tag) => {
+                      const active = feedbackTags.includes(tag);
+                      return (
+                        <button
+                          key={tag}
+                          type="button"
+                          onClick={() => toggleFeedbackTag(tag)}
+                          className={`rounded-full border px-3 py-1 text-[11px] font-medium transition ${
+                            active
+                              ? "border-[#141413] bg-[#141413] text-white"
+                              : "border-[#e6e4de] bg-[#fafaf8] text-[#52514c] hover:border-[#141413]"
+                          }`}
+                        >
+                          {tag}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+
+                <div className="flex flex-col gap-2 sm:flex-row">
+                  <input
+                    type="text"
+                    value={feedbackNote}
+                    onChange={(e) => setFeedbackNote(e.target.value)}
+                    maxLength={400}
+                    placeholder={
+                      feedbackRating === "bad"
+                        ? "Optional note: what should the AI have caught or scored differently?"
+                        : "Optional note (e.g., 'Caught my elbow flare accurately!')"
+                    }
+                    className="flex-1 rounded-xl border border-[#e6e4de] bg-[#fafaf8] px-3.5 py-2 text-xs text-[#141413] outline-none transition focus:border-[#141413] focus:bg-white"
+                  />
+                  <button
+                    type="button"
+                    disabled={feedbackSubmitting}
+                    onClick={() => submitFeedback()}
+                    className="rounded-xl bg-[#141413] px-5 py-2 text-xs font-medium text-white transition hover:bg-[#2a2a28] disabled:opacity-60"
+                  >
+                    {feedbackSubmitting ? "Saving..." : "Save feedback"}
+                  </button>
+                </div>
+
+                {feedbackError && (
+                  <p className="text-xs text-rose-700">{feedbackError}</p>
+                )}
               </div>
             )}
           </div>

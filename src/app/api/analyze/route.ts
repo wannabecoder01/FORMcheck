@@ -6,7 +6,13 @@ import crypto from "node:crypto";
 import { GoogleGenAI } from "@google/genai";
 import { z } from "zod";
 import { EXERCISES, EXERCISE_MAP, isValidExerciseId } from "@/lib/exercises";
-import { getSupabaseAdmin, logErrorEvent, saveFormAnalysis } from "@/lib/supabase";
+import {
+  fetchRecentTuningNotes,
+  getSupabaseAdmin,
+  logErrorEvent,
+  saveFormAnalysis,
+  type FeedbackEntry,
+} from "@/lib/supabase";
 import type { ExerciseId, FormAnalysisResult } from "@/lib/types";
 
 export const runtime = "nodejs";
@@ -239,6 +245,7 @@ function resolveMimeType(file: File): string | null {
 function buildCalibratedPrompt(
   exerciseOverride: string,
   userNote: string,
+  tuningNotes: FeedbackEntry[],
 ): string {
   const isCustomOverride =
     exerciseOverride !== "" && exerciseOverride !== "auto";
@@ -246,6 +253,19 @@ function buildCalibratedPrompt(
     isCustomOverride && isValidExerciseId(exerciseOverride)
       ? EXERCISE_MAP[exerciseOverride]
       : null;
+
+  const tuningBlock =
+    tuningNotes.length > 0
+      ? [
+          ``,
+          `RECENT COACH CALIBRATION NOTES (Learn from past flagged analyses — do NOT repeat these mistakes):`,
+          ...tuningNotes.map((f) => {
+            const tags = f.reason_tags?.length ? `[${f.reason_tags.join(", ")}] ` : "";
+            const note = f.note?.trim() ? f.note.trim() : "Flagged as inaccurate.";
+            return `- ${f.exercise_name} (previously scored ${f.overall_score}/100): ${tags}${note}`;
+          }),
+        ].join("\n")
+      : "";
 
   const coreRubric = [
     `STRICT, NON-LENIENT GRADING RUBRIC (Experienced Lifter Standard — ~2+ years in the gym):`,
@@ -291,6 +311,7 @@ function buildCalibratedPrompt(
       ...matchedCatalogExercise.referenceVideos.map(
         (v) => `- id: "${v.id}" | "${v.title}" (${v.focusTag})`,
       ),
+      tuningBlock,
       userNote ? `\nAthlete note: "${userNote}"` : "",
       ``,
       `Return practical, plain-English feedback following the exact JSON schema. Avoid medical diagnoses.`,
@@ -305,6 +326,7 @@ function buildCalibratedPrompt(
       `Trust the user's exercise name! Set detectedExerciseName to "${exerciseOverride}", pick the closest catalog ID for detectedExerciseId (or "bicep-curl" only if nothing matches), set detectionConfidence to "high", and needsExerciseConfirmation to false.`,
       ``,
       coreRubric,
+      tuningBlock,
       userNote ? `\nAthlete note: "${userNote}"` : "",
       ``,
       `Return practical, plain-English feedback following the exact JSON schema. Avoid medical diagnoses.`,
@@ -321,6 +343,7 @@ function buildCalibratedPrompt(
     ``,
     `SUPPORTED EXERCISE CATALOG & GUIDELINES:`,
     catalogOverview,
+    tuningBlock,
     userNote ? `\nAthlete note: "${userNote}"` : "",
     ``,
     `STEP 2: Grade form strictly against the detected exercise's rules and the rubric above. Return plain-English JSON matching the exact schema.`,
@@ -564,7 +587,8 @@ export async function POST(request: Request) {
       );
     }
 
-    const prompt = buildCalibratedPrompt(exerciseOverride, userNote);
+    const tuningNotes = await fetchRecentTuningNotes();
+    const prompt = buildCalibratedPrompt(exerciseOverride, userNote, tuningNotes);
 
     let rawText = "";
     let modelUsed = preferredModel;
