@@ -6,6 +6,7 @@ import crypto from "node:crypto";
 import { GoogleGenAI } from "@google/genai";
 import { z } from "zod";
 import { EXERCISES, EXERCISE_MAP, isValidExerciseId } from "@/lib/exercises";
+import { logErrorEvent, saveFormAnalysis } from "@/lib/supabase";
 import type { ExerciseId, FormAnalysisResult } from "@/lib/types";
 
 export const runtime = "nodejs";
@@ -628,14 +629,23 @@ export async function POST(request: Request) {
       if (oldestKey) analysisCache.delete(oldestKey);
     }
     analysisCache.set(cacheKey, result);
+    await saveFormAnalysis(result);
 
     return NextResponse.json(result);
   } catch (error) {
-    console.error("[/api/analyze] Error:", error);
     const message =
       error instanceof Error
         ? error.message
         : "Something went wrong while analyzing your video.";
+    await logErrorEvent({
+      source: "api_analyze",
+      severity: "error",
+      errorCode: "ANALYZE_EXCEPTION",
+      message,
+      context: {
+        userAgent: request.headers.get("user-agent") ?? "unknown",
+      },
+    });
     return NextResponse.json({ error: message }, { status: 500 });
   } finally {
     if (uploadedFileName) {

@@ -1,7 +1,9 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
+import Link from "next/link";
 import {
+  Activity,
   ArrowRight,
   Camera,
   Check,
@@ -191,14 +193,60 @@ export function FormCheckApp() {
         body: formData,
       });
 
-      const payload = await response.json();
+      const rawBody = await response.text();
+      let payload: (Partial<FormAnalysisResult> & { code?: string; error?: string }) | null = null;
+      try {
+        payload = rawBody ? JSON.parse(rawBody) : null;
+      } catch {
+        payload = null;
+      }
+
       if (!response.ok) {
         if (payload?.code === "API_KEY_MISSING") {
           setStage("idle");
           setShowSetup(true);
           return;
         }
-        throw new Error(payload?.error || "Analysis failed. Please try again.");
+
+        const sizeMb = (videoFile.size / (1024 * 1024)).toFixed(1);
+        const errorCode =
+          response.status === 413
+            ? "HTTP_413_TOO_LARGE"
+            : response.status === 504
+              ? "HTTP_504_TIMEOUT"
+              : `HTTP_${response.status}`;
+
+        const friendlyMessage =
+          response.status === 413
+            ? `Video is too large for Vercel's 4.5 MB limit (yours is ${sizeMb} MB). Record in 720p or trim to 5–10 seconds.`
+            : response.status === 504
+              ? "Analysis timed out on the server. Try a shorter 5–12 second clip."
+              : payload?.error ||
+                `Server returned HTTP ${response.status} (non-JSON response). Check /logs for details.`;
+
+        fetch("/api/logs", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            source: "client",
+            errorCode,
+            message: friendlyMessage,
+            context: {
+              httpStatus: response.status,
+              contentType: response.headers.get("content-type"),
+              fileName: videoFile.name,
+              fileSizeMb: Number(sizeMb),
+              mimeType: videoFile.type,
+              rawSnippet: rawBody.slice(0, 300),
+            },
+          }),
+        }).catch(() => {});
+
+        throw new Error(friendlyMessage);
+      }
+
+      if (!payload) {
+        throw new Error("Empty response received from server. Check /logs for details.");
       }
 
       const liveResult = payload as FormAnalysisResult;
@@ -207,11 +255,30 @@ export function FormCheckApp() {
       setStage("results");
     } catch (err) {
       setStage("idle");
-      setErrorMessage(
+      const message =
         err instanceof Error
           ? err.message
-          : "Something went wrong analyzing your video.",
-      );
+          : "Something went wrong analyzing your video.";
+      setErrorMessage(message);
+
+      // Log unexpected client/network/Safari errors (e.g. "The string did not match the expected pattern.")
+      if (err instanceof Error && !/^Video is too large|^Analysis timed out|^Server returned HTTP/.test(message)) {
+        fetch("/api/logs", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            source: "client",
+            errorCode: err.name || "CLIENT_FETCH_ERROR",
+            message,
+            context: {
+              fileName: videoFile.name,
+              fileSizeMb: Number((videoFile.size / (1024 * 1024)).toFixed(1)),
+              mimeType: videoFile.type,
+              online: typeof navigator !== "undefined" ? navigator.onLine : null,
+            },
+          }),
+        }).catch(() => {});
+      }
     }
   };
 
@@ -267,19 +334,29 @@ export function FormCheckApp() {
             </div>
           </button>
 
-          <button
-            type="button"
-            onClick={() => setShowSetup(true)}
-            className="inline-flex h-8 items-center gap-1.5 rounded-full border border-[#e6e4de] bg-white px-3 text-xs font-medium text-[#141413] transition hover:border-[#cfccc4]"
-          >
-            <span
-              className={`h-1.5 w-1.5 rounded-full ${
-                status.aiConfigured ? "bg-emerald-500" : "bg-amber-500"
-              }`}
-            />
-            <span>{status.aiConfigured ? "AI Ready" : "Preview Mode"}</span>
-            <Settings2 className="ml-0.5 h-3.5 w-3.5 text-[#686762]" />
-          </button>
+          <div className="flex items-center gap-2">
+            <Link
+              href="/logs"
+              className="inline-flex h-8 items-center gap-1.5 rounded-full border border-[#e6e4de] bg-white px-3 text-xs font-medium text-[#52514c] transition hover:border-[#cfccc4] hover:text-[#141413]"
+              title="View error logs and saved analyses"
+            >
+              <Activity className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">Logs</span>
+            </Link>
+            <button
+              type="button"
+              onClick={() => setShowSetup(true)}
+              className="inline-flex h-8 items-center gap-1.5 rounded-full border border-[#e6e4de] bg-white px-3 text-xs font-medium text-[#141413] transition hover:border-[#cfccc4]"
+            >
+              <span
+                className={`h-1.5 w-1.5 rounded-full ${
+                  status.aiConfigured ? "bg-emerald-500" : "bg-amber-500"
+                }`}
+              />
+              <span>{status.aiConfigured ? "AI Ready" : "Preview Mode"}</span>
+              <Settings2 className="ml-0.5 h-3.5 w-3.5 text-[#686762]" />
+            </button>
+          </div>
         </div>
       </header>
 
