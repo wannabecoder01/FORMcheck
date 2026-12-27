@@ -122,9 +122,9 @@ export function FormCheckApp() {
       return;
     }
 
-    if (file.size > 55 * 1024 * 1024) {
+    if (file.size > 50 * 1024 * 1024) {
       setErrorMessage(
-        "This clip is over 55 MB. Trim it to 5–20 seconds for quick analysis.",
+        "This clip is over 50 MB. Trim it to 5–20 seconds for quick analysis.",
       );
       return;
     }
@@ -195,7 +195,9 @@ export function FormCheckApp() {
         videoHash = null;
       }
 
-      // 2. Get a one-time resumable upload URL from our server (API key stays strictly server-side)
+      // 2. Get a one-time Supabase Storage signed upload URL (API keys stay strictly on server)
+      //    Supabase Storage sends proper CORS headers (ACAO: *) for iPhone Safari & Chrome,
+      //    and completely bypasses Vercel's 4.5 MB request body limit.
       const startUploadRes = await fetch("/api/upload-url", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -207,14 +209,21 @@ export function FormCheckApp() {
       });
 
       const startText = await startUploadRes.text();
-      let startPayload: { uploadUrl?: string; mimeType?: string; error?: string; code?: string } | null = null;
+      let startPayload: {
+        signedUrl?: string;
+        storagePath?: string;
+        storageMime?: string;
+        geminiMime?: string;
+        error?: string;
+        code?: string;
+      } | null = null;
       try {
         startPayload = startText ? JSON.parse(startText) : null;
       } catch {
         startPayload = null;
       }
 
-      if (!startUploadRes.ok || !startPayload?.uploadUrl) {
+      if (!startUploadRes.ok || !startPayload?.signedUrl || !startPayload?.storagePath) {
         if (startPayload?.code === "API_KEY_MISSING") {
           setStage("idle");
           setShowSetup(true);
@@ -226,41 +235,31 @@ export function FormCheckApp() {
         );
       }
 
-      // 3. Upload video bytes straight from phone/browser to Google Gemini (bypasses Vercel 4.5 MB cap!)
-      const directMime = startPayload.mimeType || videoFile.type || "video/mp4";
-      const directUploadRes = await fetch(startPayload.uploadUrl, {
-        method: "POST",
+      // 3. Upload video directly from phone/browser to private Supabase Storage bucket
+      const uploadMime = startPayload.storageMime || videoFile.type || "video/mp4";
+      const storageUploadRes = await fetch(startPayload.signedUrl, {
+        method: "PUT",
         headers: {
-          "X-Goog-Upload-Offset": "0",
-          "X-Goog-Upload-Command": "upload, finalize",
-          "Content-Type": directMime,
+          "Content-Type": uploadMime,
         },
         body: videoFile,
       });
 
-      const directText = await directUploadRes.text();
-      let directPayload: { file?: { name?: string; uri?: string; mimeType?: string } } | null = null;
-      try {
-        directPayload = directText ? JSON.parse(directText) : null;
-      } catch {
-        directPayload = null;
-      }
-
-      const uploadedFile = directPayload?.file;
-      if (!directUploadRes.ok || !uploadedFile?.name || !uploadedFile?.uri) {
+      if (!storageUploadRes.ok) {
+        const errBody = await storageUploadRes.text().catch(() => "");
         throw new Error(
-          `Direct video upload failed (HTTP ${directUploadRes.status}). Please retry on a stable connection.`,
+          `Video upload failed (HTTP ${storageUploadRes.status}): ${errBody.slice(0, 120) || "Please retry on a stable connection."}`,
         );
       }
 
-      // 4. Send only the tiny JSON reference (< 1 KB) to /api/analyze
+      // 4. Send only the tiny JSON reference (< 1 KB) to /api/analyze.
+      //    The server downloads from Supabase, analyzes with Gemini, and deletes the temp clip immediately.
       const response = await fetch("/api/analyze", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          fileName: uploadedFile.name,
-          fileUri: uploadedFile.uri,
-          mimeType: uploadedFile.mimeType || directMime,
+          storagePath: startPayload.storagePath,
+          mimeType: startPayload.geminiMime || "video/mp4",
           videoHash,
           originalFileName: videoFile.name,
           exerciseOverride: exerciseOverride || "auto",

@@ -6,13 +6,14 @@ import crypto from "node:crypto";
 import { GoogleGenAI } from "@google/genai";
 import { z } from "zod";
 import { EXERCISES, EXERCISE_MAP, isValidExerciseId } from "@/lib/exercises";
-import { logErrorEvent, saveFormAnalysis } from "@/lib/supabase";
+import { getSupabaseAdmin, logErrorEvent, saveFormAnalysis } from "@/lib/supabase";
 import type { ExerciseId, FormAnalysisResult } from "@/lib/types";
 
 export const runtime = "nodejs";
 export const maxDuration = 120;
 
-const MAX_VIDEO_BYTES = 55 * 1024 * 1024; // 55 MB cap
+const TEMP_BUCKET = "temp-videos";
+const MAX_VIDEO_BYTES = 50 * 1024 * 1024; // 50 MB cap
 
 // In-memory cache keyed by SHA-256 of video bytes + exerciseOverride + userNote
 // Ensures re-analyzing the exact same video produces the exact same consistent score (fixes Video 11).
@@ -378,6 +379,8 @@ export async function POST(request: Request) {
 
   let tempFilePath: string | null = null;
   let uploadedFileName: string | null = null;
+  let storagePathToDelete: string | null = null;
+  const supabase = getSupabaseAdmin();
   const client = new GoogleGenAI({ apiKey });
 
   try {
@@ -392,6 +395,7 @@ export async function POST(request: Request) {
 
     if (contentType.includes("application/json")) {
       const json = (await request.json()) as {
+        storagePath?: string;
         fileName?: string;
         fileUri?: string;
         mimeType?: string;
@@ -401,19 +405,46 @@ export async function POST(request: Request) {
         note?: string;
       };
 
-      uploadedFileName = String(json.fileName ?? "").trim() || null;
-      directFileUri = String(json.fileUri ?? "").trim() || null;
+      const storagePath = String(json.storagePath ?? "").trim();
       mimeType = String(json.mimeType ?? "video/mp4").trim();
       videoHash = json.videoHash ? String(json.videoHash).trim() : null;
       originalFileName = String(json.originalFileName ?? "uploaded-video.mp4").slice(0, 120);
       exerciseOverride = String(json.exerciseOverride ?? "auto").trim().slice(0, 80);
       userNote = String(json.note ?? "").trim().slice(0, 300);
 
-      if (!uploadedFileName || !directFileUri) {
-        return NextResponse.json(
-          { error: "Missing uploaded video reference from Gemini." },
-          { status: 400 },
-        );
+      if (storagePath) {
+        if (!supabase) {
+          return NextResponse.json(
+            { error: "Supabase is not configured on the server." },
+            { status: 503 },
+          );
+        }
+        storagePathToDelete = storagePath;
+
+        // Download temporary clip server-to-server (zero CORS, zero Vercel 4.5 MB limit)
+        const { data: blob, error: dlErr } = await supabase.storage
+          .from(TEMP_BUCKET)
+          .download(storagePath);
+
+        if (dlErr || !blob) {
+          throw new Error(
+            `Could not retrieve uploaded video from storage: ${dlErr?.message || "File not found."}`,
+          );
+        }
+        buffer = Buffer.from(await blob.arrayBuffer());
+        if (!videoHash) {
+          videoHash = crypto.createHash("sha256").update(buffer).digest("hex");
+        }
+      } else {
+        // Legacy direct Gemini file reference support
+        uploadedFileName = String(json.fileName ?? "").trim() || null;
+        directFileUri = String(json.fileUri ?? "").trim() || null;
+        if (!uploadedFileName || !directFileUri) {
+          return NextResponse.json(
+            { error: "Missing uploaded video reference." },
+            { status: 400 },
+          );
+        }
       }
     } else {
       const formData = await request.formData();
@@ -517,7 +548,7 @@ export async function POST(request: Request) {
     let attempts = 0;
 
     while (currentFile.state === "PROCESSING" && attempts < maxAttempts) {
-      await new Promise((resolve) => setTimeout(resolve, 2500));
+      await new Promise((resolve) => setTimeout(resolve, 1500));
       currentFile = await client.files.get({ name: uploadedFileName });
       attempts += 1;
     }
@@ -695,6 +726,13 @@ export async function POST(request: Request) {
     });
     return NextResponse.json({ error: message }, { status: 500 });
   } finally {
+    if (storagePathToDelete && supabase) {
+      try {
+        await supabase.storage.from(TEMP_BUCKET).remove([storagePathToDelete]);
+      } catch {
+        // Non-fatal: temporary upload cleanup
+      }
+    }
     if (uploadedFileName) {
       try {
         await client.files.delete({ name: uploadedFileName });

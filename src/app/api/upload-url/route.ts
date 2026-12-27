@@ -1,48 +1,65 @@
 import { NextResponse } from "next/server";
+import crypto from "node:crypto";
 import path from "node:path";
-import { logErrorEvent } from "@/lib/supabase";
+import { getSupabaseAdmin, logErrorEvent } from "@/lib/supabase";
 
 export const runtime = "nodejs";
 
-const MAX_VIDEO_BYTES = 55 * 1024 * 1024; // 55 MB cap
+const TEMP_BUCKET = "temp-videos";
+const MAX_VIDEO_BYTES = 50 * 1024 * 1024; // 50 MB matches Supabase free tier bucket limit
 
-const ALLOWED_MIME_MAP: Record<string, string> = {
-  "video/mp4": "video/mp4",
-  "video/quicktime": "video/mov",
-  "video/mov": "video/mov",
-  "video/webm": "video/webm",
-  "video/mpeg": "video/mpeg",
-  "video/mpg": "video/mpg",
-  "video/avi": "video/avi",
-  "video/3gpp": "video/3gpp",
+// Maps incoming browser MIME types -> { storageMime (for Supabase), geminiMime (for Gemini) }
+const MIME_MAP: Record<string, { storageMime: string; geminiMime: string }> = {
+  "video/mp4": { storageMime: "video/mp4", geminiMime: "video/mp4" },
+  "video/quicktime": { storageMime: "video/quicktime", geminiMime: "video/mov" },
+  "video/mov": { storageMime: "video/quicktime", geminiMime: "video/mov" },
+  "video/webm": { storageMime: "video/webm", geminiMime: "video/webm" },
+  "video/mpeg": { storageMime: "video/mpeg", geminiMime: "video/mpeg" },
+  "video/mpg": { storageMime: "video/mpeg", geminiMime: "video/mpg" },
+  "video/avi": { storageMime: "video/avi", geminiMime: "video/avi" },
+  "video/3gpp": { storageMime: "video/3gpp", geminiMime: "video/3gpp" },
 };
 
-const EXT_MIME_MAP: Record<string, string> = {
-  ".mp4": "video/mp4",
-  ".mov": "video/mov",
-  ".webm": "video/webm",
-  ".mpeg": "video/mpeg",
-  ".mpg": "video/mpg",
-  ".avi": "video/avi",
-  ".3gp": "video/3gpp",
+const EXT_MAP: Record<string, { ext: string; storageMime: string; geminiMime: string }> = {
+  ".mp4": { ext: ".mp4", storageMime: "video/mp4", geminiMime: "video/mp4" },
+  ".mov": { ext: ".mov", storageMime: "video/quicktime", geminiMime: "video/mov" },
+  ".webm": { ext: ".webm", storageMime: "video/webm", geminiMime: "video/webm" },
+  ".mpeg": { ext: ".mpeg", storageMime: "video/mpeg", geminiMime: "video/mpeg" },
+  ".mpg": { ext: ".mpg", storageMime: "video/mpeg", geminiMime: "video/mpg" },
+  ".avi": { ext: ".avi", storageMime: "video/avi", geminiMime: "video/avi" },
+  ".3gp": { ext: ".3gp", storageMime: "video/3gpp", geminiMime: "video/3gpp" },
 };
 
-function resolveMimeType(fileName: string, mimeType: string): string | null {
-  const fromHeader = mimeType?.toLowerCase().trim();
-  if (fromHeader && ALLOWED_MIME_MAP[fromHeader]) {
-    return ALLOWED_MIME_MAP[fromHeader];
-  }
+function resolveMimeInfo(fileName: string, rawMime: string) {
   const ext = path.extname(fileName || "").toLowerCase();
-  return EXT_MIME_MAP[ext] ?? null;
+  const normalized = rawMime?.toLowerCase().trim();
+  if (normalized && MIME_MAP[normalized]) {
+    return {
+      ext: EXT_MAP[ext]?.ext || (normalized === "video/quicktime" ? ".mov" : ".mp4"),
+      ...MIME_MAP[normalized],
+    };
+  }
+  if (ext && EXT_MAP[ext]) {
+    return EXT_MAP[ext];
+  }
+  return null;
 }
 
 export async function POST(request: Request) {
   const apiKey = process.env.GEMINI_API_KEY?.trim();
   if (!apiKey || apiKey === "your_gemini_api_key_here") {
     return NextResponse.json(
+      { code: "API_KEY_MISSING", error: "GEMINI_API_KEY is not configured yet." },
+      { status: 503 },
+    );
+  }
+
+  const supabase = getSupabaseAdmin();
+  if (!supabase) {
+    return NextResponse.json(
       {
-        code: "API_KEY_MISSING",
-        error: "GEMINI_API_KEY is not configured yet.",
+        code: "SUPABASE_MISSING",
+        error: "Supabase is not configured. Add SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY to enable large phone video uploads.",
       },
       { status: 503 },
     );
@@ -59,66 +76,67 @@ export async function POST(request: Request) {
     const fileSizeBytes = Number(body.fileSizeBytes ?? 0);
 
     if (!Number.isFinite(fileSizeBytes) || fileSizeBytes <= 0) {
-      return NextResponse.json(
-        { error: "Invalid video file size." },
-        { status: 400 },
-      );
+      return NextResponse.json({ error: "Invalid video file size." }, { status: 400 });
     }
 
     if (fileSizeBytes > MAX_VIDEO_BYTES) {
       return NextResponse.json(
         {
-          error: `Video is larger than 55 MB (${(fileSizeBytes / (1024 * 1024)).toFixed(1)} MB). Trim it to 5–20 seconds.`,
+          error: `Video is larger than 50 MB (${(fileSizeBytes / (1024 * 1024)).toFixed(1)} MB). Trim it to 5–20 seconds.`,
         },
         { status: 400 },
       );
     }
 
-    const mimeType = resolveMimeType(fileName, String(body.mimeType || ""));
-    if (!mimeType) {
+    const mimeInfo = resolveMimeInfo(fileName, String(body.mimeType || ""));
+    if (!mimeInfo) {
       return NextResponse.json(
-        { error: "Unsupported video format. Please use MP4, MOV, or WebM." },
+        { error: "Unsupported video format. Please upload an MP4, MOV, or WebM clip." },
         { status: 400 },
       );
     }
 
-    // Ask Gemini Files API for a one-time resumable upload URL.
-    // The browser uploads video bytes straight to Google, bypassing Vercel's 4.5 MB limit,
-    // while GEMINI_API_KEY stays strictly on the server.
-    const startRes = await fetch(
-      "https://generativelanguage.googleapis.com/upload/v1beta/files",
-      {
-        method: "POST",
-        headers: {
-          "x-goog-api-key": apiKey,
-          "X-Goog-Upload-Protocol": "resumable",
-          "X-Goog-Upload-Command": "start",
-          "X-Goog-Upload-Header-Content-Length": String(fileSizeBytes),
-          "X-Goog-Upload-Header-Content-Type": mimeType,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
-          file: { display_name: fileName },
-        }),
-      },
-    );
+    // Ensure private temp-videos bucket exists (auto-create safely if missing)
+    const { data: buckets } = await supabase.storage.listBuckets();
+    if (!buckets?.some((b) => b.name === TEMP_BUCKET)) {
+      await supabase.storage.createBucket(TEMP_BUCKET, {
+        public: false,
+        fileSizeLimit: MAX_VIDEO_BYTES,
+        allowedMimeTypes: [
+          "video/mp4",
+          "video/quicktime",
+          "video/webm",
+          "video/mpeg",
+          "video/avi",
+          "video/3gpp",
+        ],
+      });
+    }
 
-    const uploadUrl = startRes.headers.get("x-goog-upload-url");
-    if (!startRes.ok || !uploadUrl) {
-      const errText = await startRes.text();
+    const storagePath = `uploads/${Date.now()}-${crypto.randomUUID()}${mimeInfo.ext}`;
+    const { data: signed, error: signedErr } = await supabase.storage
+      .from(TEMP_BUCKET)
+      .createSignedUploadUrl(storagePath);
+
+    if (signedErr || !signed?.signedUrl) {
       await logErrorEvent({
         source: "api_analyze",
-        errorCode: `UPLOAD_URL_HTTP_${startRes.status}`,
-        message: errText.slice(0, 400) || "Failed to initialize resumable upload URL.",
-        context: { fileName, fileSizeBytes, mimeType },
+        errorCode: "SUPABASE_SIGNED_URL_ERROR",
+        message: signedErr?.message || "Failed to create Supabase signed upload URL.",
+        context: { fileName, fileSizeBytes, storageMime: mimeInfo.storageMime },
       });
       return NextResponse.json(
-        { error: "Could not prepare video upload. Please try again." },
+        { error: "Could not prepare secure video upload. Please try again." },
         { status: 502 },
       );
     }
 
-    return NextResponse.json({ uploadUrl, mimeType });
+    return NextResponse.json({
+      signedUrl: signed.signedUrl,
+      storagePath: signed.path,
+      storageMime: mimeInfo.storageMime,
+      geminiMime: mimeInfo.geminiMime,
+    });
   } catch (err) {
     const message = err instanceof Error ? err.message : "Upload setup failed.";
     await logErrorEvent({
