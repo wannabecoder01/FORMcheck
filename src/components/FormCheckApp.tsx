@@ -181,16 +181,91 @@ export function FormCheckApp() {
     setStage("processing");
 
     try {
-      const formData = new FormData();
-      formData.append("video", videoFile);
-      formData.append("exerciseOverride", exerciseOverride || "auto");
-      if (athleteNote.trim()) {
-        formData.append("note", athleteNote.trim());
+      // 1. Compute SHA-256 fingerprint locally so re-uploading the same clip keeps a consistent score
+      let videoHash: string | null = null;
+      try {
+        if (typeof crypto !== "undefined" && crypto.subtle) {
+          const buf = await videoFile.arrayBuffer();
+          const digest = await crypto.subtle.digest("SHA-256", buf);
+          videoHash = Array.from(new Uint8Array(digest))
+            .map((b) => b.toString(16).padStart(2, "0"))
+            .join("");
+        }
+      } catch {
+        videoHash = null;
       }
 
+      // 2. Get a one-time resumable upload URL from our server (API key stays strictly server-side)
+      const startUploadRes = await fetch("/api/upload-url", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          fileName: videoFile.name,
+          mimeType: videoFile.type || "video/mp4",
+          fileSizeBytes: videoFile.size,
+        }),
+      });
+
+      const startText = await startUploadRes.text();
+      let startPayload: { uploadUrl?: string; mimeType?: string; error?: string; code?: string } | null = null;
+      try {
+        startPayload = startText ? JSON.parse(startText) : null;
+      } catch {
+        startPayload = null;
+      }
+
+      if (!startUploadRes.ok || !startPayload?.uploadUrl) {
+        if (startPayload?.code === "API_KEY_MISSING") {
+          setStage("idle");
+          setShowSetup(true);
+          return;
+        }
+        throw new Error(
+          startPayload?.error ||
+            `Could not start upload (HTTP ${startUploadRes.status}).`,
+        );
+      }
+
+      // 3. Upload video bytes straight from phone/browser to Google Gemini (bypasses Vercel 4.5 MB cap!)
+      const directMime = startPayload.mimeType || videoFile.type || "video/mp4";
+      const directUploadRes = await fetch(startPayload.uploadUrl, {
+        method: "POST",
+        headers: {
+          "X-Goog-Upload-Offset": "0",
+          "X-Goog-Upload-Command": "upload, finalize",
+          "Content-Type": directMime,
+        },
+        body: videoFile,
+      });
+
+      const directText = await directUploadRes.text();
+      let directPayload: { file?: { name?: string; uri?: string; mimeType?: string } } | null = null;
+      try {
+        directPayload = directText ? JSON.parse(directText) : null;
+      } catch {
+        directPayload = null;
+      }
+
+      const uploadedFile = directPayload?.file;
+      if (!directUploadRes.ok || !uploadedFile?.name || !uploadedFile?.uri) {
+        throw new Error(
+          `Direct video upload failed (HTTP ${directUploadRes.status}). Please retry on a stable connection.`,
+        );
+      }
+
+      // 4. Send only the tiny JSON reference (< 1 KB) to /api/analyze
       const response = await fetch("/api/analyze", {
         method: "POST",
-        body: formData,
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          fileName: uploadedFile.name,
+          fileUri: uploadedFile.uri,
+          mimeType: uploadedFile.mimeType || directMime,
+          videoHash,
+          originalFileName: videoFile.name,
+          exerciseOverride: exerciseOverride || "auto",
+          note: athleteNote.trim(),
+        }),
       });
 
       const rawBody = await response.text();
@@ -210,19 +285,13 @@ export function FormCheckApp() {
 
         const sizeMb = (videoFile.size / (1024 * 1024)).toFixed(1);
         const errorCode =
-          response.status === 413
-            ? "HTTP_413_TOO_LARGE"
-            : response.status === 504
-              ? "HTTP_504_TIMEOUT"
-              : `HTTP_${response.status}`;
+          response.status === 504 ? "HTTP_504_TIMEOUT" : `HTTP_${response.status}`;
 
         const friendlyMessage =
-          response.status === 413
-            ? `Video is too large for Vercel's 4.5 MB limit (yours is ${sizeMb} MB). Record in 720p or trim to 5–10 seconds.`
-            : response.status === 504
-              ? "Analysis timed out on the server. Try a shorter 5–12 second clip."
-              : payload?.error ||
-                `Server returned HTTP ${response.status} (non-JSON response). Check /logs for details.`;
+          response.status === 504
+            ? "Analysis timed out on the server. Try a shorter 5–15 second clip."
+            : payload?.error ||
+              `Server returned HTTP ${response.status} (non-JSON response). Check /logs for details.`;
 
         fetch("/api/logs", {
           method: "POST",
@@ -261,8 +330,7 @@ export function FormCheckApp() {
           : "Something went wrong analyzing your video.";
       setErrorMessage(message);
 
-      // Log unexpected client/network/Safari errors (e.g. "The string did not match the expected pattern.")
-      if (err instanceof Error && !/^Video is too large|^Analysis timed out|^Server returned HTTP/.test(message)) {
+      if (err instanceof Error && !/^Analysis timed out|^Server returned HTTP/.test(message)) {
         fetch("/api/logs", {
           method: "POST",
           headers: { "Content-Type": "application/json" },

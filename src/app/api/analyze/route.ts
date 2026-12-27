@@ -381,64 +381,105 @@ export async function POST(request: Request) {
   const client = new GoogleGenAI({ apiKey });
 
   try {
-    const formData = await request.formData();
-    const fileEntry = formData.get("video");
-    const exerciseOverride = String(
-      formData.get("exerciseOverride") ?? formData.get("exerciseId") ?? "auto",
-    )
-      .trim()
-      .slice(0, 80);
-    const userNote = String(formData.get("note") ?? "").trim().slice(0, 300);
+    const contentType = request.headers.get("content-type")?.toLowerCase() ?? "";
+    let exerciseOverride = "auto";
+    let userNote = "";
+    let originalFileName = "uploaded-video.mp4";
+    let mimeType: string | null = null;
+    let videoHash: string | null = null;
+    let directFileUri: string | null = null;
+    let buffer: Buffer | null = null;
 
-    if (!(fileEntry instanceof File)) {
-      return NextResponse.json(
-        { error: "Please attach a video file to analyze." },
-        { status: 400 },
-      );
+    if (contentType.includes("application/json")) {
+      const json = (await request.json()) as {
+        fileName?: string;
+        fileUri?: string;
+        mimeType?: string;
+        videoHash?: string;
+        originalFileName?: string;
+        exerciseOverride?: string;
+        note?: string;
+      };
+
+      uploadedFileName = String(json.fileName ?? "").trim() || null;
+      directFileUri = String(json.fileUri ?? "").trim() || null;
+      mimeType = String(json.mimeType ?? "video/mp4").trim();
+      videoHash = json.videoHash ? String(json.videoHash).trim() : null;
+      originalFileName = String(json.originalFileName ?? "uploaded-video.mp4").slice(0, 120);
+      exerciseOverride = String(json.exerciseOverride ?? "auto").trim().slice(0, 80);
+      userNote = String(json.note ?? "").trim().slice(0, 300);
+
+      if (!uploadedFileName || !directFileUri) {
+        return NextResponse.json(
+          { error: "Missing uploaded video reference from Gemini." },
+          { status: 400 },
+        );
+      }
+    } else {
+      const formData = await request.formData();
+      const fileEntry = formData.get("video");
+      exerciseOverride = String(
+        formData.get("exerciseOverride") ?? formData.get("exerciseId") ?? "auto",
+      )
+        .trim()
+        .slice(0, 80);
+      userNote = String(formData.get("note") ?? "").trim().slice(0, 300);
+
+      if (!(fileEntry instanceof File)) {
+        return NextResponse.json(
+          { error: "Please attach a video file to analyze." },
+          { status: 400 },
+        );
+      }
+
+      if (fileEntry.size === 0) {
+        return NextResponse.json(
+          { error: "The uploaded video file appears to be empty." },
+          { status: 400 },
+        );
+      }
+
+      if (fileEntry.size > MAX_VIDEO_BYTES) {
+        return NextResponse.json(
+          {
+            error:
+              "Video is larger than 55 MB. Trim it to 5–20 seconds for faster analysis.",
+          },
+          { status: 400 },
+        );
+      }
+
+      mimeType = resolveMimeType(fileEntry);
+      if (!mimeType) {
+        return NextResponse.json(
+          {
+            error:
+              "Unsupported video format. Please upload an MP4, MOV, or WebM clip.",
+          },
+          { status: 400 },
+        );
+      }
+
+      originalFileName = fileEntry.name || "uploaded-video.mp4";
+      buffer = Buffer.from(await fileEntry.arrayBuffer());
+      videoHash = crypto.createHash("sha256").update(buffer).digest("hex");
     }
 
-    if (fileEntry.size === 0) {
-      return NextResponse.json(
-        { error: "The uploaded video file appears to be empty." },
-        { status: 400 },
-      );
-    }
+    const cacheKey = videoHash
+      ? `v3::${videoHash}::${exerciseOverride.toLowerCase()}::${userNote.toLowerCase()}`
+      : null;
 
-    if (fileEntry.size > MAX_VIDEO_BYTES) {
-      return NextResponse.json(
-        {
-          error:
-            "Video is larger than 55 MB. Trim it to 5–20 seconds for faster analysis.",
-        },
-        { status: 400 },
-      );
-    }
-
-    const mimeType = resolveMimeType(fileEntry);
-    if (!mimeType) {
-      return NextResponse.json(
-        {
-          error:
-            "Unsupported video format. Please upload an MP4, MOV, or WebM clip.",
-        },
-        { status: 400 },
-      );
-    }
-
-    // Read bytes & compute SHA-256 fingerprint for deterministic score caching (Video 11 fix)
-    const buffer = Buffer.from(await fileEntry.arrayBuffer());
-    const videoHash = crypto.createHash("sha256").update(buffer).digest("hex");
-    const cacheKey = `v3::${videoHash}::${exerciseOverride.toLowerCase()}::${userNote.toLowerCase()}`;
-
-    const cached = analysisCache.get(cacheKey);
-    if (cached) {
-      return NextResponse.json({
-        ...cached,
-        id: `cached-${crypto.randomUUID()}`,
-        analyzedAt: new Date().toISOString(),
-        videoFileName: fileEntry.name || cached.videoFileName,
-        reusedCachedResult: true,
-      } satisfies FormAnalysisResult);
+    if (cacheKey) {
+      const cached = analysisCache.get(cacheKey);
+      if (cached) {
+        return NextResponse.json({
+          ...cached,
+          id: `cached-${crypto.randomUUID()}`,
+          analyzedAt: new Date().toISOString(),
+          videoFileName: originalFileName || cached.videoFileName,
+          reusedCachedResult: true,
+        } satisfies FormAnalysisResult);
+      }
     }
 
     const preferredModel =
@@ -452,18 +493,23 @@ export async function POST(request: Request) {
       ]),
     );
 
-    const ext = path.extname(fileEntry.name || "") || ".mp4";
-    tempFilePath = path.join(os.tmpdir(), `formcheck-${crypto.randomUUID()}${ext}`);
-    await fs.writeFile(tempFilePath, buffer);
+    let uploadedUri = directFileUri;
 
-    const uploaded = await client.files.upload({
-      file: tempFilePath,
-      config: { mimeType },
-    });
+    if (!uploadedFileName || !uploadedUri) {
+      const ext = path.extname(originalFileName) || ".mp4";
+      tempFilePath = path.join(os.tmpdir(), `formcheck-${crypto.randomUUID()}${ext}`);
+      await fs.writeFile(tempFilePath, buffer!);
 
-    uploadedFileName = uploaded.name ?? null;
-    if (!uploadedFileName || !uploaded.uri) {
-      throw new Error("Gemini Files API did not return a valid file URI.");
+      const uploaded = await client.files.upload({
+        file: tempFilePath,
+        config: { mimeType },
+      });
+
+      uploadedFileName = uploaded.name ?? null;
+      uploadedUri = uploaded.uri ?? null;
+      if (!uploadedFileName || !uploadedUri) {
+        throw new Error("Gemini Files API did not return a valid file URI.");
+      }
     }
 
     let currentFile = await client.files.get({ name: uploadedFileName });
@@ -508,7 +554,7 @@ export async function POST(request: Request) {
             input: [
               {
                 type: "video",
-                uri: currentFile.uri ?? uploaded.uri,
+                uri: currentFile.uri ?? uploadedUri,
                 mime_type: currentFile.mimeType ?? mimeType,
               },
               {
@@ -620,15 +666,16 @@ export async function POST(request: Request) {
       analyzedAt: new Date().toISOString(),
       mode: "live",
       modelUsed,
-      videoFileName: fileEntry.name || "uploaded-video.mp4",
+      videoFileName: originalFileName,
     };
 
-    // Keep cache bounded to 100 entries
-    if (analysisCache.size >= 100) {
-      const oldestKey = analysisCache.keys().next().value;
-      if (oldestKey) analysisCache.delete(oldestKey);
+    if (cacheKey) {
+      if (analysisCache.size >= 100) {
+        const oldestKey = analysisCache.keys().next().value;
+        if (oldestKey) analysisCache.delete(oldestKey);
+      }
+      analysisCache.set(cacheKey, result);
     }
-    analysisCache.set(cacheKey, result);
     await saveFormAnalysis(result);
 
     return NextResponse.json(result);
